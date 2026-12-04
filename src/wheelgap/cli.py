@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-import packaging
+import packaging.tags
 from packaging.markers import InvalidMarker, Marker
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import canonicalize_name
@@ -1280,7 +1280,7 @@ def report_json(
         report["dockerfile_warnings"] = dockerfile_warnings
     if directory_inputs:  # an input was a directory: the file read from each, and why
         report["directory_inputs"] = directory_inputs
-    if from_log_notes is not None:  # --from-log: a failed package checked at a version the log doesn't name
+    if from_log_notes is not None:  # --from-log: what it assumed, and versions the log doesn't name
         report["from_log_notes"] = from_log_notes
     if lockdown_plan is not None:  # --lockdown: the settings, and what they allow or can't
         report["lockdown"] = lockdown_plan
@@ -2684,10 +2684,12 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                     file=sys.stderr,
                 )
         from_log_text: str | None = None
+        from_log_assumed: str | None = None  # the note on what --from-log assumed, also in from_log_notes
         if args.from_log is not None and not args.dockerfile and not (args.python and args.target):
             from_log_text = read_log(args.from_log)
             logged = log_install_target(from_log_text, need_python=not args.python, need_platform=not args.target)
             assumed_python = assumed_platform = None
+            this_machine = False
             if not args.python:
                 if logged.python is None:
                     parser.error(
@@ -2697,24 +2699,27 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                 args.python = [logged.python]
                 assumed_python = f"from the log's {logged.python_from}"
             if not args.target:
-                if logged.platform is not None:
+                if logged.platform is not None:  # a macOS or Windows pip build path, never a Linux one
                     args.target = [logged.platform]
                     assumed_platform = f"from the log's {logged.platform_from}"
-                    if logged.platform.startswith("linux-"):
-                        assumed_platform += "; pass -t musl-... if the install ran on Alpine"
                 else:
                     args.target = [running_platform()]
-                    assumed_platform = "this machine"
+                    assumed_platform = "this machine's platform"
+                    this_machine = True
             python_shown = ", ".join(item.strip() for value in args.python for item in value.split(",") if item.strip())
             platform_shown = ", ".join(
                 item.strip() for value in args.target for item in value.split(",") if item.strip()
             )
             py_part = f"Python {python_shown}" + (f" ({assumed_python})" if assumed_python else "")
             plat_part = platform_shown + (f" ({assumed_platform})" if assumed_platform else "")
-            print(
-                f"wheelgap: note: checked {py_part} on {plat_part}; pass -p and -t if the install ran elsewhere",
-                file=sys.stderr,
+            advice = (
+                "pass -t if the install ran in a container or elsewhere (such as -t musl-x86_64 for Alpine, or the "
+                "32-bit target)"
+                if this_machine
+                else "pass -p and -t if the install ran elsewhere"
             )
+            from_log_assumed = f"checked {py_part} on {plat_part}; {advice}"
+            print(f"wheelgap: note: {from_log_assumed}", file=sys.stderr)
         glibc_version, musl_version = libc_versions(args, config)
         pythons = (
             args.python
@@ -3343,9 +3348,12 @@ def _main(argv: list[str], project: Path | None = None) -> int:
             file=sys.stderr,
         )
     gaps = [r for r in rows if not r.ok]
-    # --from-log: each failed package checked at its latest release, as the log names no version (also in --json and
-    # --markdown, so a report never shows that version as the log's).
+    # --from-log: the Python and platform assumed without -p or -t, and each failed package checked at its latest
+    # release, as the log names no version (also in --json and --markdown, so a report never shows that version as the
+    # log's).
     from_log_notes: list[dict[str, str]] = []
+    if from_log_assumed is not None:  # printed on stderr before the check
+        from_log_notes.append({"kind": "assumed-target", "message": from_log_assumed})
     if args.from_log is not None:
         multi_py = len({t.python for t in targets}) > 1
         unversioned = {canonicalize_name(name) for name, version in failures if version is None}

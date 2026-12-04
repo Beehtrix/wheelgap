@@ -962,18 +962,64 @@ def test_log_install_target_reads_uv_interpreter_line():
     assert (found.python, found.python_from, found.platform) == ("3.13", "uv interpreter line", None)
 
 
+def test_log_install_target_reads_uv_managed_python_line():
+    found = log_install_target("Using CPython 3.12.15\nResolved 3 packages in 12ms\n")
+    assert (found.python, found.python_from, found.platform) == ("3.12", "uv interpreter line", None)
+
+
+def test_log_install_target_reads_uv_free_threaded_line():
+    found = log_install_target("Using CPython 3.14.0+freethreaded\n")
+    assert (found.python, found.python_from) == ("3.14t", "uv interpreter line")
+    found = log_install_target("Using CPython 3.13.5+freethreaded interpreter at: /opt/python/bin/python3.13t\n")
+    assert found.python == "3.13t"
+
+
+def test_log_install_target_reads_uv_pip_environment_line():
+    found = log_install_target("Using Python 3.12.3 environment at: .venv\nResolved 1 package in 5ms\n")
+    assert (found.python, found.python_from, found.platform) == ("3.12", "uv pip environment line", None)
+
+
+def test_log_install_target_ignores_an_indented_uv_line_in_build_output():
+    assert log_install_target("      Using CPython 3.12.8 interpreter at: /usr/bin/python3\n").python is None
+    assert log_install_target("  Using Python 3.12.3 environment at: .venv\n").python is None
+    found = log_install_target(
+        "Using CPython 3.13.1 interpreter at: /usr/bin/python3\n"
+        "      Using CPython 3.12.8 interpreter at: /tmp/build-env/bin/python\n"
+    )
+    assert found.python == "3.13"
+
+
 def test_log_install_target_reads_pip_build_path():
+    # A linux-* path names the kernel's machine, not the install's platform (32-bit userlands, musl): Python only.
     found = log_install_target("creating build/lib.linux-x86_64-cpython-313/laggard\n")
     assert (found.python, found.python_from, found.platform, found.platform_from) == (
         "3.13",
         "pip build path",
-        "linux-x86_64",
-        "pip build path",
+        None,
+        None,
     )
+    assert log_install_target("creating build/temp.linux-aarch64-cpython-311/src\n").platform is None
     found = log_install_target(r"creating build\temp.win-arm64-cpython-313\laggard" + "\n")
-    assert (found.python, found.platform) == ("3.13", "win-arm64")
+    assert (found.python, found.platform, found.platform_from) == ("3.13", "win-arm64", "pip build path")
+    found = log_install_target(r"creating build\lib.win32-cpython-39\laggard" + "\n")
+    assert (found.python, found.platform) == ("3.9", "win32")
     found = log_install_target("copying src/pyaudio/__init__.py -> build/lib.macosx-26.0-arm64-cpython-312/pyaudio\n")
     assert (found.python, found.platform) == ("3.12", "macos-arm64")
+    found = log_install_target("creating build/temp.macosx-10.13-x86_64-cpython-311/src\n")
+    assert (found.python, found.platform) == ("3.11", "macos-x86_64")
+
+
+def test_log_install_target_reads_free_threaded_pip_build_path():
+    found = log_install_target("creating build/lib.linux-x86_64-cpython-313t/laggard\n")
+    assert (found.python, found.platform) == ("3.13t", None)
+    found = log_install_target(r"creating build\temp.win-amd64-cpython-314t\Release" + "\n")
+    assert (found.python, found.platform) == ("3.14t", "win-amd64")
+
+
+def test_log_install_target_pip_path_platform_does_not_cross_spaces_or_separators():
+    assert log_install_target("see build/lib.not a path-cpython-313/x\n").python is None
+    assert log_install_target("see build/lib.a/b-cpython-313/x\n").python is None
+    assert log_install_target(r"see build\lib.a\b-cpython-313\x" + "\n").python is None
 
 
 def test_log_install_target_skips_prefixes():
@@ -988,6 +1034,8 @@ def test_log_install_target_errors_when_versions_differ():
             "Using CPython 3.12.8 interpreter at: /usr/bin/python3\n"
             "creating build/lib.linux-x86_64-cpython-313/laggard\n"
         )
+    with pytest.raises(SourceError, match=r"more than one Python version \(3\.13 and 3\.13t\)"):
+        log_install_target("Using CPython 3.13.1\ncreating build/lib.linux-x86_64-cpython-313t/laggard\n")
 
 
 def test_log_install_target_errors_when_platforms_differ():
@@ -1009,6 +1057,23 @@ def test_log_install_target_errors_when_an_unmapped_platform_is_mixed_with_a_map
     assert found.python == "3.13"
 
 
+THIS_MACHINE_ADVICE = (
+    "pass -t if the install ran in a container or elsewhere (such as -t musl-x86_64 for Alpine, or the 32-bit target)"
+)
+
+
+def pip_log_with_build_path(tmp_path, build_path, name="pip.log"):
+    path = tmp_path / name
+    path.write_text(
+        log("pip23-laggard.log").replace(
+            "running bdist_wheel\n",
+            f"running bdist_wheel\n      creating {build_path}/laggard\n",
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
 def test_from_log_reads_python_from_uv_interpreter_line(capsys, fake_pypi, tmp_path):
     path = tmp_path / "uv.log"
     path.write_text(
@@ -1019,27 +1084,62 @@ def test_from_log_reads_python_from_uv_interpreter_line(capsys, fake_pypi, tmp_p
     assert "nowheels" in out
     machine = running_platform()
     assert (
-        f"wheelgap: note: checked Python 3.13 (from the log's uv interpreter line) on {machine} (this machine); "
-        "pass -p and -t if the install ran elsewhere\n"
+        f"wheelgap: note: checked Python 3.13 (from the log's uv interpreter line) on {machine} "
+        f"(this machine's platform); {THIS_MACHINE_ADVICE}\n"
     ) in err
 
 
-def test_from_log_reads_python_and_platform_from_pip_build_path(capsys, fake_pypi, tmp_path):
-    path = tmp_path / "pip.log"
-    body = log("pip23-laggard.log").replace(
-        "running bdist_wheel\n",
-        "running bdist_wheel\n      creating build/lib.linux-x86_64-cpython-313/laggard\n",
-    )
-    path.write_text(body, encoding="utf-8")
+def test_from_log_linux_build_path_gives_the_python_and_this_machine_the_platform(
+    capsys, fake_pypi, tmp_path, monkeypatch
+):
+    # A 32-bit ARM userland on a 64-bit kernel logs linux-aarch64: the path's platform isn't used.
+    monkeypatch.setattr("wheelgap.cli.running_platform", lambda: "linux-armv7l")
+    path = pip_log_with_build_path(tmp_path, "build/temp.linux-aarch64-cpython-313")
     code, out, err = run(capsys, "--from-log", str(path), "--json", "--no-cache")
     assert code == 1
     (pkg,) = json.loads(out)["packages"]
-    assert (pkg["name"], pkg["version"], pkg["results"]) == ("laggard", "1.0", {"linux-x86_64": "source"})
+    assert (pkg["name"], pkg["version"], pkg["results"]) == ("laggard", "1.0", {"linux-armv7l": "source"})
     assert (
-        "wheelgap: note: checked Python 3.13 (from the log's pip build path) on linux-x86_64 "
-        "(from the log's pip build path; pass -t musl-... if the install ran on Alpine); "
-        "pass -p and -t if the install ran elsewhere\n"
+        "wheelgap: note: checked Python 3.13 (from the log's pip build path) on linux-armv7l "
+        f"(this machine's platform); {THIS_MACHINE_ADVICE}\n"
     ) in err
+
+
+def test_from_log_macos_build_path_gives_the_platform(capsys, fake_pypi, tmp_path, monkeypatch):
+    monkeypatch.setattr("wheelgap.cli.running_platform", lambda: "win-amd64")
+    path = pip_log_with_build_path(tmp_path, "build/lib.macosx-11.0-arm64-cpython-313")
+    code, out, err = run(capsys, "--from-log", str(path), "--json", "--no-cache")
+    assert code == 1
+    (pkg,) = json.loads(out)["packages"]
+    assert (pkg["name"], pkg["version"], pkg["results"]) == ("laggard", "1.0", {"macos-arm64": "source"})
+    assert (
+        "wheelgap: note: checked Python 3.13 (from the log's pip build path) on macos-arm64 "
+        "(from the log's pip build path); pass -p and -t if the install ran elsewhere\n"
+    ) in err
+    assert "this machine" not in err
+
+
+def test_from_log_says_what_it_assumed_in_json_and_markdown(capsys, fake_pypi, tmp_path, monkeypatch):
+    monkeypatch.setattr("wheelgap.cli.running_platform", lambda: "linux-x86_64")
+    path = pip_log_with_build_path(tmp_path, "build/lib.linux-x86_64-cpython-313")
+    message = (
+        "checked Python 3.13 (from the log's pip build path) on linux-x86_64 (this machine's platform); "
+        + THIS_MACHINE_ADVICE
+    )
+    code, out, err = run(capsys, "--from-log", str(path), "--json", "--no-cache")
+    assert code == 1
+    assert json.loads(out)["from_log_notes"][0] == {"kind": "assumed-target", "message": message}
+    assert f"wheelgap: note: {message}\n" in err
+    code, out, _ = run(capsys, "--from-log", str(path), "--markdown", "--no-cache")
+    assert code == 1
+    assert f"> **Note:** {message}" in out
+
+
+def test_from_log_json_has_no_assumed_note_when_python_and_platform_are_given(capsys, fake_pypi, tmp_path):
+    path = pip_log_with_build_path(tmp_path, "build/lib.linux-x86_64-cpython-313")
+    code, out, _ = run(capsys, "--from-log", str(path), "-p", "3.13", "-t", "win-amd64", "--json", "--no-cache")
+    assert code == 1
+    assert all(note["kind"] != "assumed-target" for note in json.loads(out)["from_log_notes"])
 
 
 def test_from_log_errors_when_the_log_names_two_pythons(capsys, tmp_path):
@@ -1058,14 +1158,7 @@ def test_from_log_errors_when_the_log_names_two_pythons(capsys, tmp_path):
 
 
 def test_from_log_given_python_and_platform_still_win(capsys, fake_pypi, tmp_path):
-    path = tmp_path / "pip.log"
-    path.write_text(
-        log("pip23-laggard.log").replace(
-            "running bdist_wheel\n",
-            "running bdist_wheel\n      creating build/lib.linux-x86_64-cpython-313/laggard\n",
-        ),
-        encoding="utf-8",
-    )
+    path = pip_log_with_build_path(tmp_path, "build/lib.linux-x86_64-cpython-313")
     code, out, err = run(capsys, "--from-log", str(path), "-p", "3.14", "-t", "win-amd64", "--json", "--no-cache")
     assert code == 1
     (pkg,) = json.loads(out)["packages"]
@@ -1079,10 +1172,7 @@ def test_from_log_given_python_still_uses_this_machine(capsys, fake_pypi):
     assert code == 1
     assert "nowheels" in out
     machine = running_platform()
-    assert (
-        f"wheelgap: note: checked Python 3.13 on {machine} (this machine); "
-        "pass -p and -t if the install ran elsewhere\n"
-    ) in err
+    assert f"wheelgap: note: checked Python 3.13 on {machine} (this machine's platform); {THIS_MACHINE_ADVICE}\n" in err
 
 
 def test_log_install_target_ignores_unmapped_platform_when_not_needed():
@@ -1092,21 +1182,15 @@ def test_log_install_target_ignores_unmapped_platform_when_not_needed():
 
 def test_log_install_target_ignores_two_pythons_when_not_needed():
     found = log_install_target(
-        "Using CPython 3.12.8 interpreter at: /usr/bin/python3\ncreating build/lib.linux-x86_64-cpython-313/laggard\n",
+        "Using CPython 3.12.8 interpreter at: /usr/bin/python3\n"
+        "creating build/lib.macosx-14.0-arm64-cpython-313/laggard\n",
         need_python=False,
     )
-    assert (found.platform, found.platform_from) == ("linux-x86_64", "pip build path")
+    assert (found.platform, found.platform_from) == ("macos-arm64", "pip build path")
 
 
 def test_from_log_explicit_target_wins_over_unmapped_platform(capsys, fake_pypi, tmp_path):
-    path = tmp_path / "pip.log"
-    path.write_text(
-        log("pip23-laggard.log").replace(
-            "running bdist_wheel\n",
-            "running bdist_wheel\n      creating build/lib.macosx-14.0-universal2-cpython-313/laggard\n",
-        ),
-        encoding="utf-8",
-    )
+    path = pip_log_with_build_path(tmp_path, "build/lib.macosx-14.0-universal2-cpython-313")
     code, out, err = run(capsys, "--from-log", str(path), "-t", "macos-arm64", "--json", "--no-cache")
     assert code == 1
     (pkg,) = json.loads(out)["packages"]
@@ -1117,7 +1201,8 @@ def test_from_log_explicit_target_wins_over_unmapped_platform(capsys, fake_pypi,
     ) in err
 
 
-def test_from_log_explicit_python_wins_over_two_logged_versions(capsys, fake_pypi, tmp_path):
+def test_from_log_explicit_python_wins_over_two_logged_versions(capsys, fake_pypi, tmp_path, monkeypatch):
+    monkeypatch.setattr("wheelgap.cli.running_platform", lambda: "linux-x86_64")
     path = tmp_path / "mixed.log"
     path.write_text(
         "Using CPython 3.12.8 interpreter at: /usr/bin/python3\n"
@@ -1132,7 +1217,7 @@ def test_from_log_explicit_python_wins_over_two_logged_versions(capsys, fake_pyp
     (pkg,) = json.loads(out)["packages"]
     assert (pkg["name"], pkg["version"], pkg["results"]) == ("laggard", "1.0", {"linux-x86_64": "source"})
     assert "more than one Python version" not in err
-    assert "from the log's pip build path; pass -t musl-... if the install ran on Alpine" in err
+    assert f"checked Python 3.13 on linux-x86_64 (this machine's platform); {THIS_MACHINE_ADVICE}\n" in err
 
 
 def test_running_platform_is_a_known_wheelgap_target():
@@ -1142,8 +1227,44 @@ def test_running_platform_is_a_known_wheelgap_target():
     assert name in PLATFORMS or name in ALIASES
 
 
-def test_running_platform_uses_win32_from_interpreter_tags(monkeypatch):
+@pytest.mark.parametrize(
+    ("tags", "expected"),
+    [
+        (["win32"], "win32"),
+        (["win_amd64"], "win-amd64"),
+        (["win_arm64"], "win-arm64"),
+        (["macosx_14_0_arm64", "macosx_14_0_universal2", "macosx_13_0_arm64"], "macos-arm64"),
+        (["macosx_14_0_x86_64", "macosx_14_0_intel", "macosx_14_0_fat64", "macosx_14_0_universal2"], "macos-x86_64"),
+        (["manylinux_2_39_x86_64", "manylinux_2_17_x86_64", "manylinux2014_x86_64", "linux_x86_64"], "linux-x86_64"),
+        (["manylinux_2_36_aarch64", "linux_aarch64"], "linux-aarch64"),
+        (["manylinux_2_36_armv7l", "linux_armv7l"], "linux-armv7l"),
+        (["musllinux_1_2_x86_64", "musllinux_1_1_x86_64", "linux_x86_64"], "musl-x86_64"),
+        (["musllinux_1_2_aarch64", "linux_aarch64"], "musl-aarch64"),
+    ],
+)
+def test_running_platform_from_interpreter_tags(monkeypatch, tags, expected):
     import packaging.tags
 
-    monkeypatch.setattr(packaging.tags, "platform_tags", lambda: ["win32"])
-    assert running_platform() == "win32"
+    monkeypatch.setattr(packaging.tags, "platform_tags", lambda: iter(tags))
+    assert running_platform() == expected
+
+
+def test_running_platform_refuses_an_unsupported_tag(monkeypatch):
+    import packaging.tags
+
+    from wheelgap.targets import TargetError
+
+    monkeypatch.setattr(packaging.tags, "platform_tags", lambda: iter(["freebsd_14_0_release_amd64"]))
+    with pytest.raises(TargetError, match=r"can't tell this interpreter's platform \(freebsd_14_0_release_amd64\)"):
+        running_platform()
+
+
+def test_from_log_on_an_unsupported_machine_is_an_input_error(capsys, fake_pypi, tmp_path, monkeypatch):
+    import packaging.tags
+
+    monkeypatch.setattr(packaging.tags, "platform_tags", lambda: iter(["freebsd_14_0_release_amd64"]))
+    path = tmp_path / "uv.log"
+    path.write_text("Using CPython 3.13.1\n" + log("uv-ansi.log"), encoding="utf-8")
+    code, out, err = run(capsys, "--from-log", str(path), "--no-cache")
+    assert (code, out) == (2, "")
+    assert "wheelgap: error: can't tell this interpreter's platform (freebsd_14_0_release_amd64); pass -t\n" in err

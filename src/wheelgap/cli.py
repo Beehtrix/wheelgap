@@ -62,7 +62,15 @@ from .dockerfile import (
     read_dockerfile,
 )
 from .github import github_annotations, relative_path, workflow_command
-from .install_log import LATEST_NOTE, failed_builds, log_source, ran_on_pypy, read_log, uv_failed_names
+from .install_log import (
+    LATEST_NOTE,
+    failed_builds,
+    log_install_target,
+    log_source,
+    ran_on_pypy,
+    read_log,
+    uv_failed_names,
+)
 from .junit import write_junit
 from .logsafe import guarded_output, write_command
 from .offline import require_offline, undo_offline
@@ -173,6 +181,36 @@ def version_string() -> str:
         f"wheelgap {__version__} (packaging {packaging.__version__}, "
         f"{platform.python_implementation()} {platform.python_version()}{suffix})"
     )
+
+
+def running_platform() -> str:
+    """The wheelgap platform this process runs on, e.g. `linux-x86_64`, `musl-aarch64`, `macos-arm64`, `win-amd64`."""
+    musl = any(tag.startswith("musllinux_") for tag in packaging.tags.platform_tags())
+    system = sys.platform
+    machine = platform.machine().lower()
+    if system == "win32":
+        arch = {
+            "x86_64": "amd64",
+            "amd64": "amd64",
+            "aarch64": "arm64",
+            "arm64": "arm64",
+            "x86": "32",
+            "i686": "32",
+            "i386": "32",
+        }.get(machine)
+        if arch is None:
+            raise TargetError(f"can't tell this machine's Windows architecture ({platform.machine()}); pass -t")
+        return f"win-{arch}" if arch != "32" else "win32"
+    if system == "darwin":
+        arch = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "arm64", "arm64": "arm64"}.get(machine)
+        if arch is None:
+            raise TargetError(f"can't tell this machine's macOS architecture ({platform.machine()}); pass -t")
+        return f"macos-{arch}"
+    arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+    name = f"{'musl' if musl else 'linux'}-{arch}"
+    if name not in PLATFORMS and name not in ALIASES:
+        raise TargetError(f"can't tell this machine's platform ({sys.platform}, {platform.machine()}); pass -t")
+    return ALIASES.get(name, name)
 
 
 def make_parser() -> argparse.ArgumentParser:
@@ -303,7 +341,8 @@ def make_parser() -> argparse.ArgumentParser:
         "--from-log",
         metavar="FILE",
         help="read the packages a failed pip, uv, Poetry or PDM install couldn't build from its log FILE (- for stdin) "
-        "and check them with --explain --suggest; needs -p and -t (or --dockerfile) for where the install ran",
+        "and check them with --explain --suggest; without -p/-t, the Python and platform come from the log "
+        "(or this machine), or pass --dockerfile",
     )
     p.add_argument("--all", action="store_true", help="show every package, not just the ones with gaps")
     p.add_argument("--explain", action="store_true", help="for each gap, list the wheels that were rejected and why")
@@ -2308,12 +2347,6 @@ def _main(argv: list[str], project: Path | None = None) -> int:
         ]
         if given:
             parser.error(f"--from-log checks the packages in the log, so it can't be used with {', '.join(given)}")
-        if not args.dockerfile and not (args.python and args.target):
-            # The log doesn't say where it ran, and the machine wheelgap runs on is often not that one.
-            parser.error(
-                "--from-log needs the Python and platform the install ran on: pass -p and -t, "
-                "such as -p 3.13 -t win-arm64 (or --dockerfile for a docker build)"
-            )
         args.explain = True
         if args.suggest is None:  # --no-suggest still turns it off
             args.suggest = True
@@ -2624,6 +2657,36 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                     f"{pin_short} patch isn't flagged",
                     file=sys.stderr,
                 )
+        from_log_text: str | None = None
+        if args.from_log is not None and not args.dockerfile and not (args.python and args.target):
+            from_log_text = read_log(args.from_log)
+            logged = log_install_target(from_log_text)
+            assumed_python = assumed_platform = None
+            if not args.python:
+                if logged.python is None:
+                    parser.error(
+                        "--from-log needs the Python and platform the install ran on: pass -p and -t, "
+                        "such as -p 3.13 -t win-arm64 (or --dockerfile for a docker build)"
+                    )
+                args.python = [logged.python]
+                assumed_python = f"from the log's {logged.python_from}"
+            if not args.target:
+                if logged.platform is not None:
+                    args.target = [logged.platform]
+                    assumed_platform = f"from the log's {logged.platform_from}"
+                else:
+                    args.target = [running_platform()]
+                    assumed_platform = "this machine"
+            python_shown = ", ".join(item.strip() for value in args.python for item in value.split(",") if item.strip())
+            platform_shown = ", ".join(
+                item.strip() for value in args.target for item in value.split(",") if item.strip()
+            )
+            py_part = f"Python {python_shown}" + (f" ({assumed_python})" if assumed_python else "")
+            plat_part = platform_shown + (f" ({assumed_platform})" if assumed_platform else "")
+            print(
+                f"wheelgap: note: checked {py_part} on {plat_part}; pass -p and -t if the install ran elsewhere",
+                file=sys.stderr,
+            )
         glibc_version, musl_version = libc_versions(args, config)
         pythons = (
             args.python
@@ -2715,7 +2778,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
         else:
             check_index_url()  # WHEELGAP_INDEX_URL only matters for the JSON API
         if args.from_log is not None:
-            log_text = read_log(args.from_log)
+            log_text = from_log_text if from_log_text is not None else read_log(args.from_log)
             failures = failed_builds(log_text, other_index=origin.other_index(index_url) is not None)
             on_pypy = ran_on_pypy(log_text)
             from_uv = uv_failed_names(log_text)  # uv's failed builds follow uv's Requires-Python rule (restored below)

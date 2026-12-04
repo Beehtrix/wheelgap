@@ -10,6 +10,7 @@ import codecs
 import re
 import shlex
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
@@ -24,6 +25,7 @@ from packaging.utils import (
 from packaging.version import InvalidVersion, Version
 
 from .sources import _NAME_RE, Source, SourceError, requirement_to_package
+from .targets import ALIASES, PLATFORMS
 
 # pip and uv end with the summary, so a longer log keeps its last 8 MiB.
 MAX_LOG_BYTES = 8 * 1024 * 1024
@@ -96,6 +98,11 @@ _PIP_SUMMARY = re.compile(r"(?:ERROR: )?Failed to build ([^`'\"]+)$")
 # never in a build's output.
 _UV = re.compile(r"\s*(?:×|├─▶|╰─▶|error:|Caused by:)\s*Failed to (?:download and )?build:? `([^`]*)`")
 _UV_NAME_VERSION = re.compile(rf"({_NAME})(?:==(\S+))?")
+# uv: `Using CPython 3.13.1 interpreter at: /usr/local/bin/python3`
+_UV_INTERPRETER = re.compile(r"Using CPython (\d+)\.(\d+)\.\d+ interpreter at:")
+# pip/setuptools: `build/lib.linux-x86_64-cpython-313` or `build/temp.win-arm64-cpython-313`
+_PIP_BUILD = re.compile(r"build[/\\](?:lib|temp)\.(.+?)-cpython-(\d{2,3})\b")
+_MACOSX_PLAT = re.compile(r"macosx-\d+(?:\.\d+)*-(arm64|x86_64)$")
 # Captured with Poetry 2.5.1 and PDM 2.29.7, normal and -v (tests/fixtures/install-log-captures.md).
 # Poetry prefixes most backend output with `    | `, but what the backend writes to stderr is at column 0, so its
 # final note counts only for a package and version one of Poetry's operation lines names earlier in the log:
@@ -606,3 +613,85 @@ def log_source(failures: list[tuple[str, str | None]]) -> Source:
     for name, version in failures:
         source.packages.append(requirement_to_package(name if version is None else f"{name}=={version}", "install log"))
     return source
+
+
+def _plain_lines(text: str) -> list[str]:
+    """Log lines with colour codes, GitHub Actions timestamps and BuildKit prefixes skipped."""
+    lines: list[str] = []
+    for line in _ANSI.sub("", text).splitlines():
+        if m := _TIMESTAMP.match(line):
+            line = line[m.end() :]
+        if m := _BUILDKIT.match(line):
+            line = line[m.end() :]
+        lines.append(line)
+    return lines
+
+
+def _cpython_tag_version(tag: str) -> str:
+    """`313` or `39` from a `cpython-XY` folder, as `3.13` or `3.9`."""
+    return f"{tag[0]}.{int(tag[1:])}"
+
+
+def _pip_build_platform(name: str) -> str | None:
+    """The wheelgap platform a pip/setuptools `build/lib.PLATFORM-cpython-XY` path names, or None if it can't be
+    mapped."""
+    if name in PLATFORMS:
+        return name
+    if name in ALIASES:
+        return ALIASES[name]
+    if m := _MACOSX_PLAT.fullmatch(name):
+        return f"macos-{m.group(1)}"
+    return None
+
+
+@dataclass(frozen=True)
+class LogInstallTarget:
+    """The Python and platform the install log names, when those exact uv and pip shapes appear."""
+
+    python: str | None
+    python_from: str | None  # "uv interpreter line" or "pip build path"
+    platform: str | None
+    platform_from: str | None  # "pip build path"
+
+
+def log_install_target(text: str) -> LogInstallTarget:
+    """The Python (and platform, when a pip build path names one) the log states.
+
+    Only uv's `Using CPython X.Y.Z interpreter at:` line and pip's `build/lib.PLATFORM-cpython-XY` /
+    `build/temp.PLATFORM-cpython-XY` paths count. Two different Python versions, or two different platforms, is an
+    error, never a guess.
+    """
+    pythons: dict[str, str] = {}  # version -> source to mention (uv wins over pip when both agree)
+    platforms: dict[str, str] = {}
+    unmapped: list[str] = []
+    for line in _plain_lines(text):
+        if m := _UV_INTERPRETER.search(line):
+            pythons[f"{m.group(1)}.{int(m.group(2))}"] = "uv interpreter line"
+        for m in _PIP_BUILD.finditer(line):
+            version = _cpython_tag_version(m.group(2))
+            pythons.setdefault(version, "pip build path")
+            plat_name = m.group(1)
+            mapped = _pip_build_platform(plat_name)
+            if mapped is None:
+                unmapped.append(plat_name)
+            else:
+                platforms.setdefault(mapped, "pip build path")
+    if len(pythons) > 1:
+        listed = " and ".join(sorted(pythons, key=lambda v: tuple(int(p) for p in v.split("."))))
+        raise SourceError(f"--from-log: the log names more than one Python version ({listed}); refusing to guess")
+    if unmapped and not platforms:
+        listed = ", ".join(dict.fromkeys(unmapped))
+        raise SourceError(
+            f"--from-log: the log's pip build path names a platform wheelgap can't map ({listed}); pass -t"
+        )
+    if len(platforms) > 1:
+        listed = " and ".join(sorted(platforms))
+        raise SourceError(f"--from-log: the log names more than one platform ({listed}); refusing to guess")
+    python = next(iter(pythons), None)
+    platform = next(iter(platforms), None)
+    return LogInstallTarget(
+        python,
+        pythons.get(python) if python else None,
+        platform,
+        platforms.get(platform) if platform else None,
+    )

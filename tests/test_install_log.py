@@ -7,7 +7,7 @@ import sys
 import pytest
 from conftest import FIXTURES
 
-from wheelgap.cli import main
+from wheelgap.cli import main, running_platform
 from wheelgap.install_log import (
     FIND_LINKS,
     MAX_LOG_BYTES,
@@ -15,6 +15,7 @@ from wheelgap.install_log import (
     OTHER_INDEX,
     LogError,
     failed_builds,
+    log_install_target,
     ran_on_pypy,
     read_log,
     uv_failed_names,
@@ -750,8 +751,8 @@ def test_a_log_from_another_index_is_checked_only_with_another_index(capsys, fak
     assert fake_pypi and all(url.startswith("https://mirror.example.com/pypi/") for url in fake_pypi)
 
 
-@pytest.mark.parametrize("given", [[], ["-p", "3.13"], ["-t", "win-amd64"]])
-def test_needs_the_python_and_platform_the_install_ran_on(capsys, given):
+@pytest.mark.parametrize("given", [[], ["-t", "win-amd64"]])
+def test_needs_the_python_when_the_log_names_none(capsys, given):
     with pytest.raises(SystemExit) as e:
         main(["--from-log", str(FIXTURES / "pip23-laggard.log"), *given])
     assert e.value.code == 2
@@ -954,3 +955,118 @@ def test_a_mixed_uv_and_pip_log_gives_uv_rule_only_to_uv_failures(tmp_path, caps
     assert packages["rangesdist"]["pip_refuses"] == {"rangesdist-1.0.tar.gz": "requires Python <3.14"}
     assert packages["pipsdist"]["results"] == {"win-amd64": "missing"}
     assert "pip_refuses" not in packages["pipsdist"]
+
+
+def test_log_install_target_reads_uv_interpreter_line():
+    found = log_install_target("Using CPython 3.13.1 interpreter at: /usr/local/bin/python3\n")
+    assert (found.python, found.python_from, found.platform) == ("3.13", "uv interpreter line", None)
+
+
+def test_log_install_target_reads_pip_build_path():
+    found = log_install_target("creating build/lib.linux-x86_64-cpython-313/laggard\n")
+    assert (found.python, found.python_from, found.platform, found.platform_from) == (
+        "3.13",
+        "pip build path",
+        "linux-x86_64",
+        "pip build path",
+    )
+    found = log_install_target(r"creating build\temp.win-arm64-cpython-313\laggard" + "\n")
+    assert (found.python, found.platform) == ("3.13", "win-arm64")
+    found = log_install_target("copying src/pyaudio/__init__.py -> build/lib.macosx-26.0-arm64-cpython-312/pyaudio\n")
+    assert (found.python, found.platform) == ("3.12", "macos-arm64")
+
+
+def test_log_install_target_skips_prefixes():
+    line = "2026-12-04T01:26:17.000Z Using CPython 3.13.1 interpreter at: /usr/local/bin/python3"
+    assert log_install_target(f"\x1b[36m{line}\x1b[0m\n").python == "3.13"
+    assert log_install_target("#12 28.56 Using CPython 3.9.18 interpreter at: /usr/bin/python3\n").python == "3.9"
+
+
+def test_log_install_target_errors_when_versions_differ():
+    with pytest.raises(SourceError, match=r"more than one Python version \(3\.12 and 3\.13\)"):
+        log_install_target(
+            "Using CPython 3.12.8 interpreter at: /usr/bin/python3\n"
+            "creating build/lib.linux-x86_64-cpython-313/laggard\n"
+        )
+
+
+def test_log_install_target_errors_when_platforms_differ():
+    with pytest.raises(SourceError, match=r"more than one platform \(linux-x86_64 and win-arm64\)"):
+        log_install_target(
+            "creating build/lib.linux-x86_64-cpython-313/a\ncreating build/temp.win-arm64-cpython-313/b\n"
+        )
+
+
+def test_from_log_reads_python_from_uv_interpreter_line(capsys, fake_pypi, tmp_path):
+    path = tmp_path / "uv.log"
+    path.write_text(
+        "Using CPython 3.13.1 interpreter at: /usr/local/bin/python3\n" + log("uv-ansi.log"), encoding="utf-8"
+    )
+    code, out, err = run(capsys, "--from-log", str(path), "--no-cache")
+    assert code == 1
+    assert "nowheels" in out
+    machine = running_platform()
+    assert (
+        f"wheelgap: note: checked Python 3.13 (from the log's uv interpreter line) on {machine} (this machine); "
+        "pass -p and -t if the install ran elsewhere\n"
+    ) in err
+
+
+def test_from_log_reads_python_and_platform_from_pip_build_path(capsys, fake_pypi, tmp_path):
+    path = tmp_path / "pip.log"
+    body = log("pip23-laggard.log").replace(
+        "running bdist_wheel\n",
+        "running bdist_wheel\n      creating build/lib.linux-x86_64-cpython-313/laggard\n",
+    )
+    path.write_text(body, encoding="utf-8")
+    code, out, err = run(capsys, "--from-log", str(path), "--json", "--no-cache")
+    assert code == 1
+    (pkg,) = json.loads(out)["packages"]
+    assert (pkg["name"], pkg["version"], pkg["results"]) == ("laggard", "1.0", {"linux-x86_64": "source"})
+    assert (
+        "wheelgap: note: checked Python 3.13 (from the log's pip build path) on linux-x86_64 "
+        "(from the log's pip build path); pass -p and -t if the install ran elsewhere\n"
+    ) in err
+
+
+def test_from_log_errors_when_the_log_names_two_pythons(capsys, tmp_path):
+    path = tmp_path / "mixed.log"
+    path.write_text(
+        "Using CPython 3.12.8 interpreter at: /usr/bin/python3\n"
+        + log("pip23-laggard.log").replace(
+            "running bdist_wheel\n",
+            "running bdist_wheel\n      creating build/lib.linux-x86_64-cpython-313/laggard\n",
+        ),
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, "--from-log", str(path), "--no-cache")
+    assert (code, out) == (2, "")
+    assert "--from-log: the log names more than one Python version (3.12 and 3.13); refusing to guess\n" in err
+
+
+def test_from_log_given_python_and_platform_still_win(capsys, fake_pypi, tmp_path):
+    path = tmp_path / "pip.log"
+    path.write_text(
+        log("pip23-laggard.log").replace(
+            "running bdist_wheel\n",
+            "running bdist_wheel\n      creating build/lib.linux-x86_64-cpython-313/laggard\n",
+        ),
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, "--from-log", str(path), "-p", "3.14", "-t", "win-amd64", "--json", "--no-cache")
+    assert code == 1
+    (pkg,) = json.loads(out)["packages"]
+    assert (pkg["name"], pkg["version"], pkg["results"]) == ("laggard", "1.0", {"win-amd64": "source"})
+    assert "from the log's" not in err
+    assert "this machine" not in err
+
+
+def test_from_log_given_python_still_uses_this_machine(capsys, fake_pypi):
+    code, out, err = run(capsys, *from_log("uv-ansi.log"))
+    assert code == 1
+    assert "nowheels" in out
+    machine = running_platform()
+    assert (
+        f"wheelgap: note: checked Python 3.13 on {machine} (this machine); "
+        "pass -p and -t if the install ran elsewhere\n"
+    ) in err

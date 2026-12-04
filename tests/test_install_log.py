@@ -1025,7 +1025,8 @@ def test_from_log_reads_python_and_platform_from_pip_build_path(capsys, fake_pyp
     assert (pkg["name"], pkg["version"], pkg["results"]) == ("laggard", "1.0", {"linux-x86_64": "source"})
     assert (
         "wheelgap: note: checked Python 3.13 (from the log's pip build path) on linux-x86_64 "
-        "(from the log's pip build path); pass -p and -t if the install ran elsewhere\n"
+        "(from the log's pip build path; pass -t musl-... if the install ran on Alpine); "
+        "pass -p and -t if the install ran elsewhere\n"
     ) in err
 
 
@@ -1070,3 +1071,60 @@ def test_from_log_given_python_still_uses_this_machine(capsys, fake_pypi):
         f"wheelgap: note: checked Python 3.13 on {machine} (this machine); "
         "pass -p and -t if the install ran elsewhere\n"
     ) in err
+
+
+def test_log_install_target_ignores_unmapped_platform_when_not_needed():
+    found = log_install_target("creating build/lib.macosx-14.0-universal2-cpython-313/laggard\n", need_platform=False)
+    assert (found.python, found.python_from) == ("3.13", "pip build path")
+
+
+def test_log_install_target_ignores_two_pythons_when_not_needed():
+    found = log_install_target(
+        "Using CPython 3.12.8 interpreter at: /usr/bin/python3\ncreating build/lib.linux-x86_64-cpython-313/laggard\n",
+        need_python=False,
+    )
+    assert (found.platform, found.platform_from) == ("linux-x86_64", "pip build path")
+
+
+def test_from_log_explicit_target_wins_over_unmapped_platform(capsys, fake_pypi, tmp_path):
+    path = tmp_path / "pip.log"
+    path.write_text(
+        log("pip23-laggard.log").replace(
+            "running bdist_wheel\n",
+            "running bdist_wheel\n      creating build/lib.macosx-14.0-universal2-cpython-313/laggard\n",
+        ),
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, "--from-log", str(path), "-t", "macos-arm64", "--json", "--no-cache")
+    assert code == 1
+    (pkg,) = json.loads(out)["packages"]
+    assert (pkg["name"], pkg["version"], pkg["results"]) == ("laggard", "1.0", {"macos-arm64": "source"})
+    assert (
+        "wheelgap: note: checked Python 3.13 (from the log's pip build path) on macos-arm64; "
+        "pass -p and -t if the install ran elsewhere\n"
+    ) in err
+
+
+def test_from_log_explicit_python_wins_over_two_logged_versions(capsys, fake_pypi, tmp_path):
+    path = tmp_path / "mixed.log"
+    path.write_text(
+        "Using CPython 3.12.8 interpreter at: /usr/bin/python3\n"
+        + log("pip23-laggard.log").replace(
+            "running bdist_wheel\n",
+            "running bdist_wheel\n      creating build/lib.linux-x86_64-cpython-313/laggard\n",
+        ),
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, "--from-log", str(path), "-p", "3.13", "--json", "--no-cache")
+    assert code == 1
+    (pkg,) = json.loads(out)["packages"]
+    assert (pkg["name"], pkg["version"], pkg["results"]) == ("laggard", "1.0", {"linux-x86_64": "source"})
+    assert "more than one Python version" not in err
+    assert "from the log's pip build path; pass -t musl-... if the install ran on Alpine" in err
+
+
+def test_running_platform_is_a_known_wheelgap_target():
+    from wheelgap.targets import ALIASES, PLATFORMS
+
+    name = running_platform()
+    assert name in PLATFORMS or name in ALIASES

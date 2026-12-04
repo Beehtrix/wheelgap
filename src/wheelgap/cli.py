@@ -183,34 +183,60 @@ def version_string() -> str:
     )
 
 
+_PLATFORM_TAG_ARCHES = (
+    "x86_64",
+    "aarch64",
+    "arm64",
+    "amd64",
+    "armv7l",
+    "ppc64le",
+    "s390x",
+    "riscv64",
+    "i686",
+)
+
+
+def _arch_from_platform_tag(tag: str) -> str | None:
+    """The architecture at the end of a packaging tag (`linux_x86_64`, `manylinux_2_41_x86_64`)."""
+    for arch in _PLATFORM_TAG_ARCHES:
+        if tag == arch or tag.endswith("_" + arch):
+            return arch
+    return None
+
+
 def running_platform() -> str:
-    """The wheelgap platform this process runs on, e.g. `linux-x86_64`, `musl-aarch64`, `macos-arm64`, `win-amd64`."""
-    musl = any(tag.startswith("musllinux_") for tag in packaging.tags.platform_tags())
-    system = sys.platform
-    machine = platform.machine().lower()
-    if system == "win32":
-        arch = {
-            "x86_64": "amd64",
-            "amd64": "amd64",
-            "aarch64": "arm64",
-            "arm64": "arm64",
-            "x86": "32",
-            "i686": "32",
-            "i386": "32",
-        }.get(machine)
+    """The wheelgap platform this interpreter runs on, e.g. `linux-x86_64`, `musl-aarch64`, `macos-arm64`, `win-amd64`.
+
+    Uses `packaging.tags.platform_tags()` so the result follows the interpreter (32-bit Python on 64-bit Windows is
+    `win32`, musl is `musl-*`), not the native CPU.
+    """
+    tags = list(packaging.tags.platform_tags())
+    musl = any(tag.startswith("musllinux_") for tag in tags)
+    for tag in tags:
+        if tag == "win32":
+            return "win32"
+        if tag.startswith("win_"):
+            name = "win-" + tag.removeprefix("win_")
+            if name in PLATFORMS:
+                return name
+        if tag.startswith("macosx_"):
+            arch = _arch_from_platform_tag(tag)
+            mac = {"arm64": "macos-arm64", "x86_64": "macos-x86_64"}.get(arch) if arch else None
+            if mac is not None:
+                return mac
+        if musl and tag.startswith("musllinux_"):
+            family = "musl"
+        elif not musl and tag.startswith(("linux_", "manylinux_")):
+            family = "linux"
+        else:
+            continue
+        arch = _arch_from_platform_tag(tag)
         if arch is None:
-            raise TargetError(f"can't tell this machine's Windows architecture ({platform.machine()}); pass -t")
-        return f"win-{arch}" if arch != "32" else "win32"
-    if system == "darwin":
-        arch = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "arm64", "arm64": "arm64"}.get(machine)
-        if arch is None:
-            raise TargetError(f"can't tell this machine's macOS architecture ({platform.machine()}); pass -t")
-        return f"macos-{arch}"
-    arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
-    name = f"{'musl' if musl else 'linux'}-{arch}"
-    if name not in PLATFORMS and name not in ALIASES:
-        raise TargetError(f"can't tell this machine's platform ({sys.platform}, {platform.machine()}); pass -t")
-    return ALIASES.get(name, name)
+            continue
+        name = f"{family}-{arch}"
+        if name in PLATFORMS or name in ALIASES:
+            return ALIASES.get(name, name)
+    raise TargetError(f"can't tell this interpreter's platform ({', '.join(tags[:3]) or sys.platform}); pass -t")
 
 
 def make_parser() -> argparse.ArgumentParser:
@@ -2660,7 +2686,7 @@ def _main(argv: list[str], project: Path | None = None) -> int:
         from_log_text: str | None = None
         if args.from_log is not None and not args.dockerfile and not (args.python and args.target):
             from_log_text = read_log(args.from_log)
-            logged = log_install_target(from_log_text)
+            logged = log_install_target(from_log_text, need_python=not args.python, need_platform=not args.target)
             assumed_python = assumed_platform = None
             if not args.python:
                 if logged.python is None:
@@ -2674,6 +2700,8 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                 if logged.platform is not None:
                     args.target = [logged.platform]
                     assumed_platform = f"from the log's {logged.platform_from}"
+                    if logged.platform.startswith("linux-"):
+                        assumed_platform += "; pass -t musl-... if the install ran on Alpine"
                 else:
                     args.target = [running_platform()]
                     assumed_platform = "this machine"

@@ -654,12 +654,13 @@ class LogInstallTarget:
     platform_from: str | None  # "pip build path"
 
 
-def log_install_target(text: str) -> LogInstallTarget:
+def log_install_target(text: str, *, need_python: bool = True, need_platform: bool = True) -> LogInstallTarget:
     """The Python (and platform, when a pip build path names one) the log states.
 
     Only uv's `Using CPython X.Y.Z interpreter at:` line and pip's `build/lib.PLATFORM-cpython-XY` /
     `build/temp.PLATFORM-cpython-XY` paths count. Two different Python versions, or two different platforms, is an
-    error, never a guess.
+    error, never a guess, but only for the dimensions that still need to be inferred (`need_python` /
+    `need_platform`): an explicit `-p` or `-t` still wins.
     """
     pythons: dict[str, str] = {}  # version -> source to mention (uv wins over pip when both agree)
     platforms: dict[str, str] = {}
@@ -676,15 +677,15 @@ def log_install_target(text: str) -> LogInstallTarget:
                 unmapped.append(plat_name)
             else:
                 platforms.setdefault(mapped, "pip build path")
-    if len(pythons) > 1:
+    if need_python and len(pythons) > 1:
         listed = " and ".join(sorted(pythons, key=lambda v: tuple(int(p) for p in v.split("."))))
         raise SourceError(f"--from-log: the log names more than one Python version ({listed}); refusing to guess")
-    if unmapped and not platforms:
+    if need_platform and unmapped and not platforms:
         listed = ", ".join(dict.fromkeys(unmapped))
         raise SourceError(
             f"--from-log: the log's pip build path names a platform wheelgap can't map ({listed}); pass -t"
         )
-    if len(platforms) > 1:
+    if need_platform and len(platforms) > 1:
         listed = " and ".join(sorted(platforms))
         raise SourceError(f"--from-log: the log names more than one platform ({listed}); refusing to guess")
     python = next(iter(pythons), None)

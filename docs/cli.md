@@ -671,8 +671,7 @@ A wheel that would fit but whose release was yanked is named with the reason `ya
 `--from-log FILE` reads a failed pip, uv, Poetry or PDM install log (`-` reads stdin), finds the
 packages that failed to build, and checks each one as `--explain --suggest` does: why no wheel fits, and the release
 that has one. When `-p` isn't given, the Python is read from the log: uv's `Using CPython 3.13.1 interpreter at:` line,
-or a pip build folder such as `build/lib.linux-x86_64-cpython-313` (which also gives the platform when `-t` isn't
-given). Without a pip path, `-t` defaults to the machine wheelgap runs on (`linux-x86_64`, `linux-aarch64`,
+or a pip build folder such as `build/lib.linux-x86_64-cpython-313` or `build/temp.win-arm64-cpython-313` (which also gives the platform when `-t` isn't given). A `linux-*` path is read as glibc; pass `-t musl-...` if the install ran on Alpine. Without a pip path, `-t` defaults to the machine wheelgap runs on (`linux-x86_64`, `linux-aarch64`,
 `macos-arm64`, `macos-x86_64`, `win-amd64`, `win-arm64`; musl when `packaging.tags` says so). A note says what was
 assumed; pass `-p` and `-t` if the install ran elsewhere (or `--dockerfile` for a docker build). If the log names no
 Python, or more than one, it's an error.

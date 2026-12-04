@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `--from-log`: when `-p` isn't given, the Python version is read from the log's uv `Using CPython X.Y.Z interpreter at:` line or a pip `build/lib.PLATFORM-cpython-XY` path, and when `-t` isn't given the platform comes from that path or this machine, with a note of what was assumed (#936, thanks [@Beehtrix](https://github.com/Beehtrix))
+- `--from-log`: when `-p` isn't given, the Python version is read from the log's uv `Using CPython X.Y.Z interpreter at:` line or a pip `build/lib.PLATFORM-cpython-XY` path, and when `-t` isn't given the platform comes from that path or this machine, with a note of what was assumed (#938, thanks [@Beehtrix](https://github.com/Beehtrix))
 - Docs: the [`AGENTS.md` block](https://wheelgap.github.io/wheelgap/agents/#for-your-projects-agentsmd) tells a coding agent what to do when an install fails building a package: run `--from-log` on the output for the release with a wheel, before reaching for compilers and system packages
 - `wheelgap lockdown` no longer names `--fix` in its notes, a flag it turns on itself: they say `lockdown`, and the "no wheel on the gap wheel list fills these gaps" note isn't printed under it, since the plan already gives each package's way out. `--json` is unchanged (#930, thanks [@omarelshamy25x](https://github.com/omarelshamy25x))
 - Add a read-only MCP `check_project` tool to discover a project's input and deployment targets before checking wheels and suggesting fixes; return no verdict when targets cannot be determined. (#919, thanks [@AdityaSreevatsaK](https://github.com/AdityaSreevatsaK))

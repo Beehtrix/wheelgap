@@ -680,7 +680,7 @@ def log_install_target(text: str, *, need_python: bool = True, need_platform: bo
     if need_python and len(pythons) > 1:
         listed = " and ".join(sorted(pythons, key=lambda v: tuple(int(p) for p in v.split("."))))
         raise SourceError(f"--from-log: the log names more than one Python version ({listed}); refusing to guess")
-    if need_platform and unmapped and not platforms:
+    if need_platform and unmapped:
         listed = ", ".join(dict.fromkeys(unmapped))
         raise SourceError(
             f"--from-log: the log's pip build path names a platform wheelgap can't map ({listed}); pass -t"

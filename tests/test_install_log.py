@@ -997,6 +997,18 @@ def test_log_install_target_errors_when_platforms_differ():
         )
 
 
+def test_log_install_target_errors_when_an_unmapped_platform_is_mixed_with_a_mapped_one():
+    with pytest.raises(SourceError, match=r"can't map \(macosx-14.0-universal2\)"):
+        log_install_target(
+            "creating build/lib.linux-x86_64-cpython-313/a\ncreating build/lib.macosx-14.0-universal2-cpython-313/b\n"
+        )
+    found = log_install_target(
+        "creating build/lib.linux-x86_64-cpython-313/a\ncreating build/lib.macosx-14.0-universal2-cpython-313/b\n",
+        need_platform=False,
+    )
+    assert found.python == "3.13"
+
+
 def test_from_log_reads_python_from_uv_interpreter_line(capsys, fake_pypi, tmp_path):
     path = tmp_path / "uv.log"
     path.write_text(
@@ -1128,3 +1140,10 @@ def test_running_platform_is_a_known_wheelgap_target():
 
     name = running_platform()
     assert name in PLATFORMS or name in ALIASES
+
+
+def test_running_platform_uses_win32_from_interpreter_tags(monkeypatch):
+    import packaging.tags
+
+    monkeypatch.setattr(packaging.tags, "platform_tags", lambda: ["win32"])
+    assert running_platform() == "win32"
